@@ -13,7 +13,6 @@ const dbConfig = {
     }
 };
 
-// bağlantı yapıyoruz
 const connectDB = async () => {
     try {
         const pool = await sql.connect(dbConfig);
