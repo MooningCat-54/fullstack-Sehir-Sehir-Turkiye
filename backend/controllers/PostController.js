@@ -290,48 +290,70 @@ const deleteOfficialPlace = async (req, res) => {
 
     try {
         const pool = await connectDB();
-        const result = await pool.request()
-            .input('id', sql.Int, id)
-            .query("SELECT MainImage FROM OfficialPlaces WHERE Id = @id");
-
-        if (result.recordset.length === 0) {
-            return res.status(404).send("Silinecek kayıt bulunamadı.");
-        }
-
-        const targetPost = result.recordset[0]; 
-
-        await pool.request()
-            .input('id', sql.Int, id)
-            .query("DELETE FROM PlaceCategories WHERE PlaceId = @id");
         
-        await pool.request()
+        const imagesResult = await pool.request()
             .input('id', sql.Int, id)
-            .query("DELETE FROM OfficialPlaces WHERE Id = @id");
+            .query(`
+                SELECT op.MainImage, opd.AdditionalImage 
+                FROM OfficialPlaces op
+                LEFT JOIN OfficialPlaceDetails opd ON op.Id = opd.PlaceId
+                WHERE op.Id = @id
+            `);
 
-        if (targetPost && targetPost.MainImage) {
-            const fullPath = path.join(__dirname, '..', targetPost.MainImage);
-            
-            if (fs.existsSync(fullPath)) {
-                fs.unlinkSync(fullPath);
-                console.log("BAŞARILI: Resim klasörden silindi.");
-            } 
-            else {
-                console.log("UYARI: Veritabanında yol var ama dosya klasörde bulunamadı.");
-            }
+        if (imagesResult.recordset.length === 0) {
+            return res.status(404).json({ success: false, message: "Silinecek kayıt bulunamadı." });
         }
 
-        res.status(200).json({ success: true, message: "Kayıt ve resim başarıyla silindi." });
+        const { MainImage, AdditionalImage } = imagesResult.recordset[0];
+        const rootDir = path.resolve(__dirname, '..');
+
+        const transaction = new sql.Transaction(pool);
+        await transaction.begin();
+
+        try {
+            await transaction.request()
+                .input('id', sql.Int, id)
+                .query("DELETE FROM PlaceCategories WHERE PlaceId = @id");
+
+            await transaction.request()
+                .input('id', sql.Int, id)
+                .query("DELETE FROM OfficialPlaceDetails WHERE PlaceId = @id");
+            
+            await transaction.request()
+                .input('id', sql.Int, id)
+                .query("DELETE FROM OfficialPlaces WHERE Id = @id");
+
+            await transaction.commit();
+
+            if (MainImage && !MainImage.includes('default')) {
+                const absPath = path.join(rootDir, MainImage.replace(/^\//, ''));
+                if (fs.existsSync(absPath)) fs.unlinkSync(absPath);
+            }
+
+            if (AdditionalImage) {
+                const absPath = path.join(rootDir, AdditionalImage.replace(/^\//, ''));
+                if (fs.existsSync(absPath)) fs.unlinkSync(absPath);
+            }
+
+            res.status(200).json({ success: true, message: "Kayıt, bağlı detaylar ve tüm resimler başarıyla silindi." });
+
+        } 
+        catch (innerErr) {
+            await transaction.rollback();
+            throw innerErr;
+        }
 
     } 
     catch (err) {
-        console.error("Silme Hatası:", err);
-        res.status(500).json({ success: false, error: err.message });
+        console.error("Resmi Rota Silme Hatası:", err);
+        res.status(500).json({ success: false, error: "Silme işlemi esnasında sunucu hatası oluştu." });
     }
 };
 
 const updateOfficialPlace = async (req, res) => {
     const { id } = req.params;
     const { title, city, description, locationDetail, detailedContent, categoryIds } = req.body;
+
     const mainImageFile = req.files && req.files['image'] ? req.files['image'][0] : null;
     const additionalImageFile = req.files && req.files['additionalImage'] ? req.files['additionalImage'][0] : null;
 
@@ -356,19 +378,35 @@ const updateOfficialPlace = async (req, res) => {
         let finalMainImage = oldMainImage;
         let finalAdditionalImage = oldAdditionalImage;
 
+        const rootDir = path.resolve(__dirname, '..');
+
         if (mainImageFile) {
             finalMainImage = `/uploads/official/${mainImageFile.filename}`;
             if (oldMainImage && !oldMainImage.includes('default')) {
-                const absPath = path.join(__dirname, '..', oldMainImage);
-                if (fs.existsSync(absPath)) fs.unlinkSync(absPath);
+                const cleanPath = oldMainImage.replace(/^\//, '');
+                const absPath = path.join(rootDir, cleanPath);
+                
+                if (fs.existsSync(absPath)) {
+                    fs.unlinkSync(absPath);
+                    console.log(`🗑️ Eski ana resim başarıyla silindi: ${absPath}`);
+                } else {
+                    console.log(`⚠️ Eski ana resim diskte bulunamadı: ${absPath}`);
+                }
             }
         }
 
         if (additionalImageFile) {
             finalAdditionalImage = `/uploads/official/${additionalImageFile.filename}`;
             if (oldAdditionalImage) {
-                const absPath = path.join(__dirname, '..', oldAdditionalImage);
-                if (fs.existsSync(absPath)) fs.unlinkSync(absPath);
+                const cleanPath = oldAdditionalImage.replace(/^\//, '');
+                const absPath = path.join(rootDir, cleanPath);
+                
+                if (fs.existsSync(absPath)) {
+                    fs.unlinkSync(absPath);
+                    console.log(`🗑️ Eski ek resim başarıyla silindi: ${absPath}`);
+                } else {
+                    console.log(`⚠️ Eski ek resim diskte bulunamadı: ${absPath}`);
+                }
             }
         }
 
@@ -393,7 +431,7 @@ const updateOfficialPlace = async (req, res) => {
             await transaction.request()
                 .input('id', sql.Int, id)
                 .input('detailedContent', sql.NVarChar, detailedContent || '')
-                .input('additionalImage', sql.finalAdditionalImage, finalAdditionalImage)
+                .input('additionalImage', sql.NVarChar, finalAdditionalImage)
                 .query(`
                     IF EXISTS (SELECT 1 FROM OfficialPlaceDetails WHERE PlaceId = @id)
                     BEGIN
@@ -429,8 +467,7 @@ const updateOfficialPlace = async (req, res) => {
             await transaction.rollback();
             throw err;
         }
-    } 
-    catch (err) {
+    } catch (err) {
         console.error("UPDATE OFFICIAL PLACE ERROR:", err);
         res.status(500).json({ success: false, error: 'İşlem başarısız.' });
     }
